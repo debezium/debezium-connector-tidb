@@ -14,6 +14,10 @@ import java.time.Instant;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import com.fasterxml.jackson.core.StreamReadConstraints;
 
 import io.debezium.DebeziumException;
 import io.debezium.data.Envelope.Operation;
@@ -182,5 +186,51 @@ public class TiCdcEventParserTest {
         assertThat(event).isNotNull();
         assertThat(event.commitTs()).isEqualTo(446245805252059138L);
         assertThat(event.clusterId()).isEqualTo("tidb-cluster-2");
+    }
+
+    private static String envelope(String schema, String payload) {
+        return "{\"schema\":" + schema + ",\"payload\":" + payload + "}";
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "", "null", "17", "[]", "{}", "{\"schema\":{}}", "{\"schema\":null,\"payload\":{}}",
+            "{\"schema\":{},\"payload\":null}", "{\"schema\":{},\"payload\":{},\"payload\":null}" })
+    public void shouldRejectMessageWithoutEnvelope(String value) {
+        assertThatThrownBy(() -> parser.parse(TOPIC, null, bytes(value)))
+                .isInstanceOf(DebeziumException.class)
+                .hasMessageContaining("protocol=debezium");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "{}", "17", "[]", "{\"after\":{\"id\":17}}", "{\"op\":\"t\"}", "{\"op\":\"c\"}", "{\"op\":\"c\",\"source\":{\"db\":\"a\"}}" })
+    public void shouldSkipPayloadWithoutDataChange(String payload) {
+        assertThat(parser.parse(TOPIC, null, bytes(envelope("{}", payload)))).isNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "{\"after\":{\"id\":}}", "{\"after\":{\"id\":17", "{\"after\":\"\\x\"}" })
+    public void shouldRejectBrokenJsonInMessageWithoutOperation(String payload) {
+        assertThatThrownBy(() -> parser.parse(TOPIC, null, bytes(envelope("{}", payload))))
+                .isInstanceOf(DebeziumException.class)
+                .hasMessageContaining("as JSON");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "", "\"op\":\"t\",", "\"op\":\"c\",", "\"op\":\"c\",\"source\":{\"db\":\"a\"}," })
+    public void shouldRejectOversizedStringInMessageThatWouldBeSkipped(String fields) {
+        final String oversized = "x".repeat(StreamReadConstraints.DEFAULT_MAX_STRING_LEN + 1);
+        final byte[] value = bytes(envelope("{}", "{" + fields + "\"after\":\"" + oversized + "\"}"));
+
+        assertThatThrownBy(() -> parser.parse(TOPIC, null, value))
+                .isInstanceOf(DebeziumException.class)
+                .hasMessageContaining("as JSON");
+    }
+
+    @Test
+    public void shouldUseLastValueOfRepeatedField() {
+        final String value = message("null", "{\"id\":17,\"name\":\"scooter\"}", "c")
+                .replace("\"op\":\"c\"", "\"op\":\"d\",\"op\":\"c\"");
+
+        assertThat(parser.parse(TOPIC, null, bytes(value)).operation()).isEqualTo(Operation.CREATE);
     }
 }

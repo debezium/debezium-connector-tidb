@@ -16,8 +16,11 @@ import org.apache.kafka.connect.json.JsonConverter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import io.debezium.DebeziumException;
 import io.debezium.data.Envelope.FieldName;
@@ -35,6 +38,9 @@ import io.debezium.util.Strings;
  * ({@code server_id=0}, {@code file=""}, {@code pos=0}) and carries the real position in
  * extension fields; those extensions ({@code commitTs}, {@code clusterId}) are read from the raw
  * JSON since they are not always declared in the message schema.
+ * <p>
+ * The converter reads the complete message, so the raw JSON is only read into a tree for the few
+ * payload fields needed here. The inline schema and the row images are skipped.
  *
  * @author Aviral Srivastava
  */
@@ -72,7 +78,7 @@ public class TiCdcEventParser implements AutoCloseable {
             return null;
         }
 
-        final JsonNode message = readTree(topic, value);
+        final JsonNode message = readEnvelope(topic, value);
         if (!message.hasNonNull(PAYLOAD_FIELD) || !message.hasNonNull(SCHEMA_FIELD)) {
             throw new DebeziumException("Message on TiCDC topic '" + topic + "' has no schema/payload envelope. "
                     + "The connector requires the TiCDC changefeed to produce Debezium-format JSON messages with inline schemas "
@@ -80,25 +86,29 @@ public class TiCdcEventParser implements AutoCloseable {
         }
 
         final JsonNode payload = message.get(PAYLOAD_FIELD);
-        final JsonNode opNode = payload.get("op");
+        final JsonNode opNode = payload.get(FieldName.OPERATION);
         if (opNode == null || opNode.isNull()) {
+            checkReadable(topic, value);
             LOGGER.debug("Skipping non data change message on TiCDC topic {}", topic);
             return null;
         }
         final Operation operation = Operation.forCode(opNode.asText());
         if (operation == null || operation == Operation.TRUNCATE || operation == Operation.MESSAGE) {
+            checkReadable(topic, value);
             LOGGER.debug("Skipping message with unsupported operation '{}' on TiCDC topic {}", opNode.asText(), topic);
             return null;
         }
 
         final JsonNode source = payload.get(FieldName.SOURCE);
         if (source == null || source.isNull()) {
+            checkReadable(topic, value);
             LOGGER.warn("Skipping data change message without source info on TiCDC topic {}", topic);
             return null;
         }
         final String db = textOf(source, "db");
         final String table = textOf(source, "table");
         if (Strings.isNullOrEmpty(db) || Strings.isNullOrEmpty(table)) {
+            checkReadable(topic, value);
             LOGGER.warn("Skipping data change message without database/table info on TiCDC topic {}", topic);
             return null;
         }
@@ -107,9 +117,9 @@ public class TiCdcEventParser implements AutoCloseable {
         final long commitTs = longOf(source, COMMIT_TS_FIELDS);
         final String clusterId = textOf(source, CLUSTER_ID_FIELDS);
         // The source-level ts_ms is the commit time in TiDB, the payload-level one is the TiCDC processing time
-        long sourceTsMs = longOf(source, "ts_ms");
+        long sourceTsMs = longOf(source, FieldName.TIMESTAMP);
         if (sourceTsMs == 0) {
-            sourceTsMs = longOf(payload, "ts_ms");
+            sourceTsMs = longOf(payload, FieldName.TIMESTAMP);
         }
 
         final SchemaAndValue typedValue = valueConverter.toConnectData(topic, value);
@@ -134,13 +144,69 @@ public class TiCdcEventParser implements AutoCloseable {
                 Instant.ofEpochMilli(sourceTsMs), commitTs, clusterId);
     }
 
-    private JsonNode readTree(String topic, byte[] value) {
-        try {
-            return mapper.readTree(value);
+    /**
+     * Reads the parts of the message that decide how it is handled: whether schema and payload are
+     * present, and the operation, source and timestamp of the payload. Everything else is skipped.
+     */
+    private JsonNode readEnvelope(String topic, byte[] value) {
+        final ObjectNode envelope = mapper.createObjectNode();
+        try (JsonParser parser = mapper.createParser(value)) {
+            if (parser.nextToken() != JsonToken.START_OBJECT) {
+                return envelope;
+            }
+            while (parser.nextToken() != JsonToken.END_OBJECT) {
+                final String fieldName = parser.currentName();
+                final JsonToken token = parser.nextToken();
+                if (PAYLOAD_FIELD.equals(fieldName)) {
+                    envelope.set(fieldName, token == JsonToken.START_OBJECT ? readPayload(parser) : parser.readValueAsTree());
+                }
+                else if (SCHEMA_FIELD.equals(fieldName) && token == JsonToken.VALUE_NULL) {
+                    envelope.putNull(fieldName);
+                }
+                else {
+                    parser.skipChildren();
+                    if (SCHEMA_FIELD.equals(fieldName)) {
+                        // Only its presence matters here, the converter reads the content
+                        envelope.putObject(fieldName);
+                    }
+                }
+            }
+            return envelope;
         }
         catch (IOException e) {
-            throw new DebeziumException("Failed to parse message on TiCDC topic '" + topic + "' as JSON", e);
+            throw parseFailure(topic, e);
         }
+    }
+
+    private JsonNode readPayload(JsonParser parser) throws IOException {
+        final ObjectNode payload = mapper.createObjectNode();
+        while (parser.nextToken() != JsonToken.END_OBJECT) {
+            final String fieldName = parser.currentName();
+            parser.nextToken();
+            switch (fieldName) {
+                case FieldName.OPERATION, FieldName.SOURCE, FieldName.TIMESTAMP -> payload.set(fieldName, parser.<JsonNode> readValueAsTree());
+                default -> parser.skipChildren();
+            }
+        }
+        return payload;
+    }
+
+    /**
+     * Reads the complete message. Called before a message is skipped, because such a message never
+     * reaches the converter and {@link JsonParser#skipChildren()} does not enforce all limits of
+     * the JSON parser. A message that cannot be read must fail rather than be skipped.
+     */
+    private void checkReadable(String topic, byte[] value) {
+        try {
+            mapper.readTree(value);
+        }
+        catch (IOException e) {
+            throw parseFailure(topic, e);
+        }
+    }
+
+    private static DebeziumException parseFailure(String topic, IOException e) {
+        return new DebeziumException("Failed to parse message on TiCDC topic '" + topic + "' as JSON", e);
     }
 
     private static Schema rowSchemaOf(Schema envelopeSchema, String topic) {
