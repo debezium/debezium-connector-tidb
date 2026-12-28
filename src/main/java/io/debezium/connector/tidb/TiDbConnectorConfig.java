@@ -57,6 +57,12 @@ public class TiDbConnectorConfig extends RelationalDatabaseConnectorConfig {
 
     protected static final String TICDC_CONSUMER_PREFIX = "ticdc.consumer.";
 
+    /**
+     * Limits how much one fetch from a broker returns. The Kafka default of 50 MiB lets a consumer
+     * of many partitions buffer far more than the connector needs to stay busy.
+     */
+    protected static final int DEFAULT_TICDC_FETCH_MAX_BYTES = 10 * 1024 * 1024;
+
     private static final Set<String> BUILT_IN_DB_NAMES = Collect.unmodifiableSet(
             "information_schema", "mysql", "performance_schema", "sys", "metrics_schema", "inspection_schema", "lightning_task_info");
 
@@ -405,6 +411,7 @@ public class TiDbConnectorConfig extends RelationalDatabaseConnectorConfig {
         if (!Strings.isNullOrEmpty(ticdcBootstrapServers)) {
             this.ticdcConsumerProperties.put("bootstrap.servers", ticdcBootstrapServers);
         }
+        this.ticdcConsumerProperties.putIfAbsent("fetch.max.bytes", String.valueOf(DEFAULT_TICDC_FETCH_MAX_BYTES));
         this.sqlEndpointConfigured = !Strings.isNullOrEmpty(config.getString(JDBC_HOSTNAME));
         this.requiresSourceColumnMetadata = requiresSourceColumnMetadata(config);
     }
@@ -453,7 +460,8 @@ public class TiDbConnectorConfig extends RelationalDatabaseConnectorConfig {
 
     /**
      * @return the properties for the Kafka consumer reading the TiCDC topics; any property
-     *         prefixed with {@code ticdc.consumer.} is passed through verbatim
+     *         prefixed with {@code ticdc.consumer.} is passed through verbatim and wins over the
+     *         default the connector sets for {@code fetch.max.bytes}
      */
     public Properties getTicdcConsumerProperties() {
         final Properties props = new Properties();

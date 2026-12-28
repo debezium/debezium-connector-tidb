@@ -123,6 +123,13 @@ public class TiDbConnectorConfigTest {
     }
 
     @Test
+    public void shouldLimitConsumerFetchSizeByDefault() {
+        final TiDbConnectorConfig config = new TiDbConnectorConfig(minimalConfig().build());
+
+        assertThat(config.getTicdcConsumerProperties()).containsEntry("fetch.max.bytes", "10485760");
+    }
+
+    @Test
     public void shouldFilterBuiltInDatabases() {
         assertThat(TiDbConnectorConfig.isBuiltInDatabase("mysql")).isTrue();
         assertThat(TiDbConnectorConfig.isBuiltInDatabase("INFORMATION_SCHEMA")).isTrue();

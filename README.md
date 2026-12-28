@@ -131,7 +131,7 @@ Minimal example:
 | `ticdc.topics` | — | Comma-separated list of topics written by the changefeed. |
 | `ticdc.initial.offset` | `earliest` | Where to start reading when no offsets are stored (`earliest`/`latest`). |
 | `ticdc.poll.timeout.ms` | `500` | Poll timeout of the internal consumer. |
-| `ticdc.consumer.*` | — | Pass-through properties for the internal Kafka consumer (e.g. security settings). |
+| `ticdc.consumer.*` | — | Pass-through properties for the internal Kafka consumer (e.g. security settings). The connector sets `fetch.max.bytes` to `10485760` (10 MiB) to limit memory use with many partitions; set `ticdc.consumer.fetch.max.bytes` to change it. If you raise `ticdc.consumer.max.partition.fetch.bytes` above 10 MiB, raise `ticdc.consumer.fetch.max.bytes` too, because the total limit also applies. |
 | `snapshot.mode` | `no_data` | `no_data` (no data snapshot, structure learned from the TiCDC messages), `initial` (snapshot all captured tables through the SQL endpoint on first start, then stream) or `initial_only` (snapshot and stop). |
 | `database.hostname` | — | Hostname of the TiDB SQL endpoint. Required for `initial` and `initial_only`. |
 | `database.port` | `4000` | Port of the TiDB SQL endpoint. |
